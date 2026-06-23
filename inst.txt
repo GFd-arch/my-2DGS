@@ -1,0 +1,20 @@
+1.video to pics
+python scripts/video_to_frames.py --input  --output_dir --fps 12
+python scripts/video_to_frames.py --input input/schoolbag.mp4 --output_dir processed/schoolbags --fps 12
+
+
+2.pics into COLMAP
+python convert.py --source_path output_dir --colmap_executable COLMAP\COLMAP.bat --camera PINHOLE
+
+
+3.train and view the model
+python train.py -s processed/ducks(path to COLMAP or NeRF Synthetic dataset)
+
+python view.py -s processed/ducks(path to COLMAP or NeRF Synthetic dataset) -m (trained model)
+python view.py -s processed/ducks -m output/c58796d2-9
+
+
+4.export a mesh within a bounded volume
+python render.py -m <path to pre-trained model> -s <path to COLMAP dataset> 
+python render.py -m output/26839416-e -s processed/dogs2
+

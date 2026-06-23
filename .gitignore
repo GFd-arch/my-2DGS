@@ -12,3 +12,13 @@ data
 eval
 *.npz
 **/tmp
+
+# local datasets, generated COLMAP data, and downloaded binaries
+processed/
+colmap_res/
+COLMAP/
+
+# local scratch files
+*.bak
+condaenv.*.requirements.txt
+splatting

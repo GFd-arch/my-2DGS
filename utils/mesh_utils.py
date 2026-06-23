@@ -44,24 +44,32 @@ def post_process_mesh(mesh, cluster_to_keep=1000):
 
 def to_cam_open3d(viewpoint_stack):
     camera_traj = []
+
     for i, viewpoint_cam in enumerate(viewpoint_stack):
-        W = viewpoint_cam.image_width
-        H = viewpoint_cam.image_height
-        ndc2pix = torch.tensor([
-            [W / 2, 0, 0, (W-1) / 2],
-            [0, H / 2, 0, (H-1) / 2],
-            [0, 0, 0, 1]]).float().cuda().T
-        intrins =  (viewpoint_cam.projection_matrix @ ndc2pix)[:3,:3].T
-        intrinsic=o3d.camera.PinholeCameraIntrinsic(
-            width=viewpoint_cam.image_width,
-            height=viewpoint_cam.image_height,
-            cx = intrins[0,2].item(),
-            cy = intrins[1,2].item(), 
-            fx = intrins[0,0].item(), 
-            fy = intrins[1,1].item()
+        W = int(viewpoint_cam.image_width)
+        H = int(viewpoint_cam.image_height)
+
+        # compute intrinsic from projection matrix on CPU using numpy to avoid device mismatches
+        proj_np = viewpoint_cam.projection_matrix.cpu().numpy()
+        ndc2pix = np.array([
+            [W / 2, 0, 0, (W - 1) / 2],
+            [0, H / 2, 0, (H - 1) / 2],
+            [0, 0, 0, 1]
+        ], dtype=np.float32).T
+
+        intrins = (proj_np @ ndc2pix)[:3, :3].T
+
+        intrinsic = o3d.camera.PinholeCameraIntrinsic(
+            width=W,
+            height=H,
+            cx=float(intrins[0, 2]),
+            cy=float(intrins[1, 2]),
+            fx=float(intrins[0, 0]),
+            fy=float(intrins[1, 1])
         )
 
-        extrinsic=np.asarray((viewpoint_cam.world_view_transform.T).cpu().numpy())
+        extrinsic = np.asarray((viewpoint_cam.world_view_transform.T).cpu().numpy())
+
         camera = o3d.camera.PinholeCameraParameters()
         camera.extrinsic = extrinsic
         camera.intrinsic = intrinsic
@@ -159,23 +167,65 @@ class GaussianExtractor(object):
             color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8
         )
 
-        for i, cam_o3d in tqdm(enumerate(to_cam_open3d(self.viewpoint_stack)), desc="TSDF integration progress"):
+        try:
+            cam_list = to_cam_open3d(self.viewpoint_stack)
+            print(f"[TSDF] to_cam_open3d returned {len(cam_list)} cameras")
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            print("[TSDF] to_cam_open3d failed, aborting TSDF integration")
+            return None
+
+        for i, cam_o3d in tqdm(enumerate(cam_list), desc="TSDF integration progress"):
             rgb = self.rgbmaps[i]
             depth = self.depthmaps[i]
-            
+
+            # debug info: shapes / ranges
+            try:
+                print(f"[TSDF] frame {i}: rgb.shape={tuple(rgb.shape)}, depth.shape={tuple(depth.shape)}")
+                print(f"[TSDF] rgb min/max: {float(rgb.min()):.6f}/{float(rgb.max()):.6f}")
+                print(f"[TSDF] depth min/max: {float(depth.min()):.6f}/{float(depth.max()):.6f}")
+            except Exception:
+                print(f"[TSDF] frame {i}: could not read tensor stats")
+
             # if we have mask provided, use it
             if mask_backgrond and (self.viewpoint_stack[i].gt_alpha_mask is not None):
-                depth[(self.viewpoint_stack[i].gt_alpha_mask < 0.5)] = 0
+                try:
+                    mask = (self.viewpoint_stack[i].gt_alpha_mask < 0.5)
+                    depth[mask] = 0
+                except Exception:
+                    print(f"[TSDF] frame {i}: failed to apply mask")
 
-            # make open3d rgbd
-            rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
-                o3d.geometry.Image(np.asarray(np.clip(rgb.permute(1,2,0).cpu().numpy(), 0.0, 1.0) * 255, order="C", dtype=np.uint8)),
-                o3d.geometry.Image(np.asarray(depth.permute(1,2,0).cpu().numpy(), order="C")),
-                depth_trunc = depth_trunc, convert_rgb_to_intensity=False,
-                depth_scale = 1.0
-            )
+            # prepare numpy arrays for Open3D
+            try:
+                rgb_np = np.asarray(np.clip(rgb.permute(1,2,0).cpu().numpy(), 0.0, 1.0) * 255, order="C", dtype=np.uint8)
+                depth_np = np.asarray(depth.permute(1,2,0).cpu().numpy(), order="C")
+                print(f"[TSDF] frame {i}: rgb_np.shape={rgb_np.shape}, rgb_np.dtype={rgb_np.dtype}")
+                print(f"[TSDF] frame {i}: depth_np.shape={depth_np.shape}, depth_np.dtype={depth_np.dtype}")
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                print(f"[TSDF] frame {i}: failed to convert tensors to numpy")
+                continue
 
-            volume.integrate(rgbd, intrinsic=cam_o3d.intrinsic, extrinsic=cam_o3d.extrinsic)
+            # make open3d rgbd and integrate, with exception handling
+            try:
+                rgb_o3d = o3d.geometry.Image(rgb_np)
+                depth_o3d = o3d.geometry.Image(depth_np)
+                rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
+                    rgb_o3d,
+                    depth_o3d,
+                    depth_trunc = depth_trunc, convert_rgb_to_intensity=False,
+                    depth_scale = 1.0
+                )
+
+                volume.integrate(rgbd, intrinsic=cam_o3d.intrinsic, extrinsic=cam_o3d.extrinsic)
+                print(f"[TSDF] Integrated frame {i}")
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                print(f"[TSDF] frame {i}: integration failed, skipping")
+                continue
 
         mesh = volume.extract_triangle_mesh()
         return mesh

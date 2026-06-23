@@ -16,8 +16,34 @@ from torch import nn
 import os
 from utils.system_utils import mkdir_p
 from plyfile import PlyData, PlyElement
-from utils.sh_utils import RGB2SH
-from simple_knn._C import distCUDA2
+from utils.sh_utils import RGB2SH, SH2RGB
+
+try:
+    from simple_knn._C import distCUDA2
+except ImportError:
+    print("Warning: simple_knn._C not available, using CPU fallback for nearest-neighbor distance.")
+    def distCUDA2(points):
+        # CPU fallback for environments without simple_knn/CUDA support.
+        # Return squared nearest-neighbor distance for each point.
+        if points.ndim != 2 or points.shape[1] != 3:
+            raise ValueError("distCUDA2 expects points of shape [N, 3]")
+        if points.shape[0] <= 1:
+            return torch.zeros((points.shape[0],), dtype=points.dtype, device=points.device)
+
+        pts = points.cpu().float()
+        n = pts.shape[0]
+        out = torch.full((n,), float('inf'), dtype=pts.dtype, device=pts.device)
+        chunk_size = 4096
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            chunk = pts[start:end]
+            dist = torch.cdist(chunk, pts, p=2)
+            if dist.shape[1] == n:
+                idx = torch.arange(start, end, device=dist.device)
+                dist[torch.arange(dist.shape[0], device=dist.device), idx] = float('inf')
+            out[start:end] = dist.min(dim=1).values.pow(2).to(out.device)
+        return out
+
 from utils.graphics_utils import BasicPointCloud
 from utils.general_utils import strip_symmetric, build_scaling_rotation
 
@@ -28,7 +54,8 @@ class GaussianModel:
             RS = build_scaling_rotation(torch.cat([scaling * scaling_modifier, torch.ones_like(scaling)], dim=-1), rotation).permute(0,2,1)
             trans = torch.zeros((center.shape[0], 4, 4), dtype=torch.float, device="cuda")
             trans[:,:3,:3] = RS
-            trans[:, 3,:3] = center
+            # place translation in the last column (homogeneous transform): trans[:3,3] = center
+            trans[:,:3,3] = center
             trans[:, 3, 3] = 1
             return trans
         
@@ -198,10 +225,29 @@ class GaussianModel:
         scale = self._scaling.detach().cpu().numpy()
         rotation = self._rotation.detach().cpu().numpy()
 
-        dtype_full = [(attribute, 'f4') for attribute in self.construct_list_of_attributes()]
+        # Also export RGB for visualization (from the DC SH coefficients)
+        try:
+            # f_dc has shape (N, 3*1) flattened -> reshape to (N,3) representing SH DC per channel
+            f_dc_rgb_sh = f_dc[:, :3]
+            rgb = SH2RGB(torch.tensor(f_dc_rgb_sh)).numpy()
+            rgb_u1 = np.clip((rgb * 255.0).round(), 0, 255).astype(np.uint8)
+        except Exception:
+            rgb_u1 = np.zeros((xyz.shape[0], 3), dtype=np.uint8)
+
+        # Build dtype including RGB as unsigned bytes so viewers like MeshLab show colors
+        dtype_full = [("x", 'f4'), ("y", 'f4'), ("z", 'f4'),
+                      ("nx", 'f4'), ("ny", 'f4'), ("nz", 'f4'),
+                      ("red", 'u1'), ("green", 'u1'), ("blue", 'u1')]
+
+        # add remaining float attributes (keep original ordering for other properties)
+        for attribute in self.construct_list_of_attributes()[6:]:
+            dtype_full.append((attribute, 'f4'))
 
         elements = np.empty(xyz.shape[0], dtype=dtype_full)
-        attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation), axis=1)
+        # concatenate attributes in the same order as dtype_full
+        other_attrs = np.concatenate((f_dc, f_rest, opacities, scale, rotation), axis=1)
+        attributes = np.concatenate((xyz, normals, rgb_u1.astype(np.float32), other_attrs), axis=1)
+        # assign tuples
         elements[:] = list(map(tuple, attributes))
         el = PlyElement.describe(elements, 'vertex')
         PlyData([el]).write(path)
@@ -248,7 +294,7 @@ class GaussianModel:
         self._xyz = nn.Parameter(torch.tensor(xyz, dtype=torch.float, device="cuda").requires_grad_(True))
         self._features_dc = nn.Parameter(torch.tensor(features_dc, dtype=torch.float, device="cuda").transpose(1, 2).contiguous().requires_grad_(True))
         self._features_rest = nn.Parameter(torch.tensor(features_extra, dtype=torch.float, device="cuda").transpose(1, 2).contiguous().requires_grad_(True))
-        self._opacity = nn.Parameter(torch.tensor(opacities, dtype=torch.float, device="cuda").requires_grad_(True))
+        self._opacity = nn.Parameter(torch.tensor(opacities.copy(), dtype=torch.float, device="cuda").requires_grad_(True))
         self._scaling = nn.Parameter(torch.tensor(scales, dtype=torch.float, device="cuda").requires_grad_(True))
         self._rotation = nn.Parameter(torch.tensor(rots, dtype=torch.float, device="cuda").requires_grad_(True))
 
